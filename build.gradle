@@ -28,7 +28,7 @@ javadoc {
         title "FreeSWITCH ESL Client"
         failOnError false
         noTimestamp true
-        addStringOption '-Xdoclint:none'
+        addBooleanOption('Xdoclint:none', true)
     }
 }
 
@@ -176,15 +176,9 @@ def normalizePgpSecretKey = { raw ->
     if (!raw) {
         return null
     }
-    def text = raw.toString().trim()
-    if (text.contains('-----BEGIN PGP')) {
-        return text
-            .readLines()
-            .findAll { line ->
-                def t = line.trim()
-                !(t.isEmpty() || t.startsWith('-----BEGIN PGP') || t.startsWith('-----END PGP') || t.startsWith('='))
-            }
-            .join('')
+    def text = raw.toString().replace('\uFEFF', '').trim()
+    if (!text.contains('\n') && text.contains('\\n')) {
+        text = text.replace('\\r\\n', '\n').replace('\\n', '\n')
     }
     return text
 }
