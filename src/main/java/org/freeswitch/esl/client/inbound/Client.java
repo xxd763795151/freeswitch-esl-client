@@ -15,14 +15,18 @@
  */
 package org.freeswitch.esl.client.inbound;
 
-import com.google.common.base.Throwables;
+import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import com.google.common.util.concurrent.Uninterruptibles;
 import io.netty.bootstrap.Bootstrap;
-import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioSocketChannel;
+import org.freeswitch.esl.client.EslClientStats;
+import org.freeswitch.esl.client.internal.AbstractEslClientHandler;
+import org.freeswitch.esl.client.internal.AsyncCompletions;
 import org.freeswitch.esl.client.internal.Context;
 import org.freeswitch.esl.client.internal.IModEslApi;
 import org.freeswitch.esl.client.transport.CommandResponse;
@@ -33,10 +37,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.SocketAddress;
+import java.nio.channels.ClosedChannelException;
 import java.util.List;
-import java.util.Optional;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+
+import static com.google.common.base.Preconditions.checkArgument;
 
 /**
  * Entry point to connect to a running FreeSWITCH Event Socket Library module, as a client.
@@ -49,16 +57,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class Client implements IModEslApi {
 
+	private static final AtomicLong SESSION_IDS = new AtomicLong();
+	// Serialize only the reservation and publication of a connection attempt.
+	// A terminate() between sessions must still cancel the replacement.
+	private final Object connectLock = new Object();
+	private boolean connecting;
+	private boolean connectCancelled;
 	private final Logger log = LoggerFactory.getLogger(this.getClass());
 	private final List<IEslEventListener> eventListeners = new CopyOnWriteArrayList<>();
-	private final AtomicBoolean authenticatorResponded = new AtomicBoolean(false);
-	private final ConcurrentHashMap<String, CompletableFuture<EslEvent>> backgroundJobs =
-			new ConcurrentHashMap<>();
-
-	private boolean authenticated;
-	private CommandResponse authenticationResponse;
-	private Optional<Context> clientContext = Optional.empty();
-	private ExecutorService callbackExecutor = Executors.newSingleThreadExecutor();
+	private final AtomicReference<Session> current = new AtomicReference<>();
+	private volatile int commandTimeoutSeconds = AbstractEslClientHandler.DEFAULT_COMMAND_TIMEOUT_SECONDS;
+	private volatile ExecutorService callbackExecutor;
 
 	public void addEventListener(IEslEventListener listener) {
 		if (listener != null) {
@@ -66,93 +75,93 @@ public class Client implements IModEslApi {
 		}
 	}
 
+	/** Current connection's async statistics, or an empty snapshot when disconnected. */
+	public EslClientStats getAsyncStats() {
+		Session session = current.get();
+		return session == null || session.context == null ? EslClientStats.empty() : session.context.getAsyncStats();
+	}
+
 	@Override
 	public boolean canSend() {
-		return clientContext.isPresent()
-			&& clientContext.get().canSend()
-			&& authenticated;
+		Session session = current.get();
+		return session != null && session.canSend();
 	}
 
-	private void checkConnected() {
-		if (!canSend()) {
+	private Context connectedContext() {
+		Session session = current.get();
+		if (session == null || !session.canSend()) {
 			throw new IllegalStateException("Not connected to FreeSWITCH Event Socket");
 		}
+		return session.context;
 	}
 
+	/**
+	 * Set the command reply timeout for subsequent connections (default 60 seconds).
+	 * Zero disables it. Does not affect authentication or acknowledged background jobs.
+	 * @param seconds non-negative response timeout in seconds
+	 */
+	public void setCommandTimeoutSeconds(int seconds) {
+		checkArgument(seconds >= 0, "Command timeout must be non-negative");
+		commandTimeoutSeconds = seconds;
+	}
+
+	/**
+	 * Use a caller-owned executor for subsequent connections. Callbacks are serialized
+	 * per connection. Pass null to restore the default dedicated non-daemon thread.
+	 */
 	public void setCallbackExecutor(ExecutorService callbackExecutor) {
 		this.callbackExecutor = callbackExecutor;
 	}
 
 	/**
 	 * Attempt to establish an authenticated connection to the nominated FreeSWITCH ESL server socket.
-	 * This call will block, waiting for an authentication handshake to occur, or timeout after the
-	 * supplied number of seconds.
+	 * Replacing an active connection terminates it without waiting for an exit reply.
+	 * The timeout covers replacement, TCP setup and authentication.
 	 *
 	 * @param clientAddress  a SocketAddress representing the endpoint to connect to
 	 * @param password       server event socket is expecting (set in event_socket_conf.xml)
-	 * @param timeoutSeconds number of seconds to wait for the server socket before aborting
+	 * @param timeoutSeconds total number of seconds allowed for this attempt
 	 */
 	public void connect(SocketAddress clientAddress, String password, int timeoutSeconds) throws InboundConnectionFailure {
-		long startTime = System.currentTimeMillis();
-		// If already connected, disconnect first
-		if (canSend()) {
-			close();
+		long deadline = nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+		synchronized (connectLock) {
+			if (connecting) {
+				throw new IllegalStateException("Connection attempt already in progress");
+			}
+			connecting = true;
+			connectCancelled = false;
 		}
-
-		log.info("Connecting to {} ...", clientAddress);
-
-		EventLoopGroup workerGroup = new NioEventLoopGroup();
-
-		// Configure this client
-		Bootstrap bootstrap = new Bootstrap()
-				.group(workerGroup)
-				.channel(NioSocketChannel.class)
-				.option(ChannelOption.SO_KEEPALIVE, true);
-
-		// Add ESL handler and factory
-		InboundClientHandler handler = new InboundClientHandler(password, protocolListener);
-		bootstrap.handler(new InboundChannelInitializer(handler));
-
-		// Attempt connection
-		ChannelFuture future = bootstrap.connect(clientAddress);
-
-		// Wait till attempt succeeds, fails or timeouts
-		if (!future.awaitUninterruptibly(timeoutSeconds, TimeUnit.SECONDS)) {
-			throw new InboundConnectionFailure("Timeout connecting to " + clientAddress);
-		}
-		// Did not timeout
-		final Channel channel = future.channel();
-		// But may have failed anyway
-		if (!future.isSuccess()) {
-			log.warn("Failed to connect to [{}]", clientAddress, future.cause());
-
-			workerGroup.shutdownGracefully();
-
-			throw new InboundConnectionFailure("Could not connect to " + clientAddress, future.cause());
-		}
-
-		log.info("Connected to {}", clientAddress);
-
-		//  Wait for the authentication handshake to call back
-		// 需要避免超时
-		while (!authenticatorResponded.get()) {
+		try {
+			AsyncCompletions.initialize();
+			Session previous = current.get();
+			if (previous != null && previous.beginClose()) {
+				// The old peer may be silent, even with command timeouts disabled.
+				previous.terminate(new ClosedChannelException());
+			}
+			checkConnectDeadline(clientAddress, deadline);
+			Session session = new Session(callbackExecutor, deadline);
+			boolean connected = false;
 			try {
-				Thread.sleep(250);
-			} catch (InterruptedException e) {
-				// ignore
+				synchronized (connectLock) {
+					if (connectCancelled) {
+						throw new InboundConnectionFailure("Connection cancelled");
+					}
+					current.set(session);
+				}
+				session.open(clientAddress, password);
+				connected = true;
+			} finally {
+				// The first event can call close() before the connect thread wakes up.
+				// In that case exit() owns cleanup, including a possible reply timeout.
+				if (!connected && session.state != State.CLOSING) {
+					session.terminate(new ClosedChannelException());
+				}
 			}
-			if (System.currentTimeMillis() - startTime > timeoutSeconds * 1000L) {
-				throw new InboundConnectionFailure("Authentication timeout");
+		} finally {
+			synchronized (connectLock) {
+				connecting = false;
 			}
 		}
-
-		this.clientContext = Optional.of(new Context(channel, handler));
-
-		if (!authenticated) {
-			throw new InboundConnectionFailure("Authentication failed: " + authenticationResponse.getReplyText());
-		}
-
-		log.info("Authenticated");
 	}
 
 	/**
@@ -167,8 +176,7 @@ public class Client implements IModEslApi {
 	 */
 	@Override
 	public EslMessage sendApiCommand(String command, String arg) {
-		checkConnected();
-		return clientContext.get().sendApiCommand(command, arg);
+		return connectedContext().sendApiCommand(command, arg);
 	}
 
 	/**
@@ -180,12 +188,12 @@ public class Client implements IModEslApi {
 	 *
 	 * @param command API command to send
 	 * @param arg     command arguments
-	 * @return String Job-UUID that the server will tag result event with.
+	 * @return a future for the matching BACKGROUND_JOB event. Local overload fails it with
+	 * {@link org.freeswitch.esl.client.EslClientOverloadedException} before sending.
 	 */
 	@Override
 	public CompletableFuture<EslEvent> sendBackgroundApiCommand(String command, String arg) {
-		checkConnected();
-		return clientContext.get().sendBackgroundApiCommand(command, arg);
+		return connectedContext().sendBackgroundApiCommand(command, arg);
 	}
 
 	/**
@@ -207,8 +215,7 @@ public class Client implements IModEslApi {
 	 */
 	@Override
 	public CommandResponse setEventSubscriptions(EventFormat format, String events) {
-		checkConnected();
-		return clientContext.get().setEventSubscriptions(format, events);
+		return connectedContext().setEventSubscriptions(format, events);
 	}
 
 	/**
@@ -218,8 +225,7 @@ public class Client implements IModEslApi {
 	 */
 	@Override
 	public CommandResponse cancelEventSubscriptions() {
-		checkConnected();
-		return clientContext.get().cancelEventSubscriptions();
+		return connectedContext().cancelEventSubscriptions();
 	}
 
 	/**
@@ -244,8 +250,7 @@ public class Client implements IModEslApi {
 	 */
 	@Override
 	public CommandResponse addEventFilter(String eventHeader, String valueToFilter) {
-		checkConnected();
-		return clientContext.get().addEventFilter(eventHeader, valueToFilter);
+		return connectedContext().addEventFilter(eventHeader, valueToFilter);
 	}
 
 	/**
@@ -257,8 +262,7 @@ public class Client implements IModEslApi {
 	 */
 	@Override
 	public CommandResponse deleteEventFilter(String eventHeader, String valueToFilter) {
-		checkConnected();
-		return clientContext.get().deleteEventFilter(eventHeader, valueToFilter);
+		return connectedContext().deleteEventFilter(eventHeader, valueToFilter);
 	}
 
 	/**
@@ -270,8 +274,7 @@ public class Client implements IModEslApi {
 	 */
 	@Override
 	public CommandResponse sendMessage(SendMsg sendMsg) {
-		checkConnected();
-		return clientContext.get().sendMessage(sendMsg);
+		return connectedContext().sendMessage(sendMsg);
 	}
 
 	/**
@@ -282,8 +285,7 @@ public class Client implements IModEslApi {
 	 */
 	@Override
 	public CommandResponse setLoggingLevel(LoggingLevel level) {
-		checkConnected();
-		return clientContext.get().setLoggingLevel(level);
+		return connectedContext().setLoggingLevel(level);
 	}
 
 	/**
@@ -293,8 +295,7 @@ public class Client implements IModEslApi {
 	 */
 	@Override
 	public CommandResponse cancelLogging() {
-		checkConnected();
-		return clientContext.get().cancelLogging();
+		return connectedContext().cancelLogging();
 	}
 
 	/**
@@ -303,60 +304,237 @@ public class Client implements IModEslApi {
 	 * @return a {@link CommandResponse} with the server's response.
 	 */
 	public CommandResponse close() {
-		checkConnected();
-
-		try {
-			if (clientContext.isPresent()) {
-				return new CommandResponse("exit", clientContext.get().sendCommand("exit"));
-			} else {
-				throw new IllegalStateException("not connected/authenticated");
-			}
-		} catch (Throwable t) {
-			throw Throwables.propagate(t);
+		Session session = current.get();
+		if (session == null || !session.beginClose()) {
+			throw new IllegalStateException("Not connected to FreeSWITCH Event Socket");
 		}
-
-
+		return session.exit();
 	}
 
-    /**
-     * Terminate the client and close the socket connection
-     */
-    public void terminate() {
-        if (clientContext.isPresent()) {
-            clientContext.get().closeChannel();
-            log.info("Closing channel");
-        } else {
-            log.info("Already terminated");
-        }
-    }
+	/** Cancel a pending connection or terminate an active one without waiting for exit. */
+	public void terminate() {
+		Session session;
+		synchronized (connectLock) {
+			connectCancelled = connecting;
+			session = current.get();
+		}
+		if (session != null) {
+			session.terminate(new ClosedChannelException());
+		}
+	}
 
-	/*
-		*  Internal observer of the ESL protocol
-		*/
-	private final IEslProtocolListener protocolListener = new IEslProtocolListener() {
+	long nanoTime() {
+		return System.nanoTime();
+	}
 
-		@Override
-		public void authResponseReceived(CommandResponse response) {
-			authenticatorResponded.set(true);
-			authenticated = response.isOk();
-			authenticationResponse = response;
-			log.debug("Auth response success={}, message=[{}]", authenticated, response.getReplyText());
+	private void checkConnectDeadline(SocketAddress address, long deadline) throws InboundConnectionFailure {
+		if (deadline - nanoTime() <= 0) {
+			throw connectTimeout(address);
+		}
+	}
+
+	private static InboundConnectionFailure connectTimeout(SocketAddress address) {
+		return new InboundConnectionFailure("Timeout connecting to " + address, new TimeoutException());
+	}
+
+	void awaitConnection(SocketAddress address, ChannelFuture connection, long deadline) throws InboundConnectionFailure {
+		if (!connection.awaitUninterruptibly(deadline - nanoTime(), TimeUnit.NANOSECONDS)) {
+			throw connectTimeout(address);
+		}
+		if (!connection.isSuccess()) {
+			throw new InboundConnectionFailure("Could not connect to " + address, connection.cause());
+		}
+	}
+
+	EventLoopGroup createWorkerGroup(long id) {
+		return new NioEventLoopGroup(1, new ThreadFactoryBuilder()
+				.setNameFormat("esl-inbound-io-" + id).setDaemon(false).build());
+	}
+
+	ExecutorService createCallbackExecutor(long id) {
+		return Executors.newSingleThreadExecutor(new ThreadFactoryBuilder()
+				.setNameFormat("esl-inbound-callback-" + id).setDaemon(false).build());
+	}
+
+	private enum State { CONNECTING, CONNECTED, CLOSING, TERMINATED }
+
+	// All resources below belong to this connection only, except a supplied executor.
+	private final class Session implements IEslProtocolListener {
+		private final long id = SESSION_IDS.incrementAndGet();
+		private final long deadline;
+		private EventLoopGroup workerGroup;
+		private final ExecutorService ownedCallbacks;
+		private final Executor callbacks;
+		private final CompletableFuture<CommandResponse> authentication = new CompletableFuture<>();
+
+		private volatile State state = State.CONNECTING;
+		private ChannelFuture connection;
+		private volatile Context context;
+
+		Session(ExecutorService supplied, long deadline) {
+			this.deadline = deadline;
+			if (supplied == null) {
+				ownedCallbacks = createCallbackExecutor(id);
+				callbacks = ownedCallbacks;
+			} else {
+				ownedCallbacks = null;
+				callbacks = MoreExecutors.newSequentialExecutor(supplied);
+			}
 		}
 
-		@Override
-		public void eventReceived(final Context ctx, final EslEvent event) {
-			log.debug("Event received [{}]", event);
-			for (final IEslEventListener listener : eventListeners) {
-				callbackExecutor.execute(() -> listener.onEslEvent(ctx, event));
+		boolean canSend() {
+			return state == State.CONNECTED && context.canSend();
+		}
+
+		void open(SocketAddress address, String password) throws InboundConnectionFailure {
+			log.info("Connecting to {} ...", address);
+			// Publish the channel as part of the same transition that starts the attempt.
+			// Neither the TCP wait nor the authentication wait holds the session lock.
+			synchronized (this) {
+				if (state == State.TERMINATED) {
+					throw new InboundConnectionFailure("Connection cancelled");
+				}
+				checkConnectDeadline(address, deadline);
+				workerGroup = createWorkerGroup(id);
+				InboundClientHandler handler = new InboundClientHandler(password, this, commandTimeoutSeconds);
+				checkConnectDeadline(address, deadline);
+				connection = new Bootstrap()
+						.group(workerGroup)
+						.channel(NioSocketChannel.class)
+						.option(ChannelOption.SO_KEEPALIVE, true)
+						.handler(new InboundChannelInitializer(handler))
+						.connect(address);
+				connection.channel().closeFuture().addListener(ignored -> shutdownWorker());
+				context = new Context(connection.channel(), handler);
+			}
+			awaitConnection(address, connection, deadline);
+			awaitAuthentication();
+			synchronized (this) {
+				if (state != State.CONNECTED || current.get() != this || !context.canSend()) {
+					throw new InboundConnectionFailure("Disconnected during authentication");
+				}
+			}
+			log.info("Authenticated");
+		}
+
+		private void awaitAuthentication() throws InboundConnectionFailure {
+			try {
+				CommandResponse response;
+				try {
+					response = Uninterruptibles.getUninterruptibly(authentication,
+							deadline - nanoTime(), TimeUnit.NANOSECONDS);
+				} catch (TimeoutException timeout) {
+					// An on-time reply may already own the lock. Use whichever result wins.
+					synchronized (this) {
+						authentication.completeExceptionally(timeout);
+					}
+					response = Uninterruptibles.getUninterruptibly(authentication);
+				}
+				if (!response.isOk()) {
+					throw new InboundConnectionFailure("Authentication failed: " + response.getReplyText());
+				}
+			} catch (ExecutionException e) {
+				Throwable cause = e.getCause();
+				throw new InboundConnectionFailure(cause instanceof TimeoutException
+						? "Authentication timeout" : "Authentication failed", cause);
+			}
+		}
+
+		synchronized boolean beginClose() {
+			if (state == State.TERMINATED) {
+				return false;
+			}
+			if (state != State.CONNECTED) {
+				throw new IllegalStateException("Connection is not ready or already closing");
+			}
+			context.checkBlockingAllowed();
+			state = State.CLOSING;
+			return true;
+		}
+
+		CommandResponse exit() {
+			try {
+				return new CommandResponse("exit", context.sendCommand("exit"));
+			} finally {
+				// A peer can acknowledge exit without closing its end of the socket.
+				terminate(new ClosedChannelException());
+			}
+		}
+
+		private void shutdownWorker() {
+			workerGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS);
+		}
+
+		void terminate(Throwable cause) {
+			boolean notify;
+			synchronized (this) {
+				if (state == State.TERMINATED) {
+					return;
+				}
+				notify = state == State.CONNECTED || state == State.CLOSING;
+				state = State.TERMINATED;
+				current.compareAndSet(this, null);
+			}
+			authentication.completeExceptionally(cause);
+			try {
+				if (connection != null) {
+					connection.cancel(false);
+					context.closeChannel();
+				} else if (workerGroup != null) {
+					shutdownWorker();
+				}
+			} finally {
+				// No event can now be submitted after the final notification.
+				try {
+					if (notify) {
+						dispatch(IEslEventListener::onDisconnected);
+					}
+				} finally {
+					if (ownedCallbacks != null) {
+						ownedCallbacks.shutdown();
+					}
+				}
 			}
 		}
 
 		@Override
-		public void disconnected() {
-			log.info("Disconnected ...");
-			clientContext.ifPresent(Context::closeChannel);
-			clientContext = Optional.empty();
-			eventListeners.forEach(IEslEventListener::onDisconnected);
+		public synchronized void authResponseReceived(CommandResponse response) {
+			if (state != State.CONNECTING || current.get() != this || authentication.isDone()) {
+				return;
+			}
+			if (deadline - nanoTime() <= 0) {
+				authentication.completeExceptionally(new TimeoutException());
+				return;
+			}
+			if (response.isOk() && context.canSend()) {
+				// The next frame in this same read may already be a business event.
+				state = State.CONNECTED;
+			}
+			authentication.complete(response);
 		}
-	};
+
+		@Override
+		public synchronized void eventReceived(Context ctx, EslEvent event) {
+			if (state == State.CONNECTED && current.get() == this) {
+				dispatch(listener -> listener.onEslEvent(ctx, event));
+			}
+		}
+
+		private void dispatch(Consumer<IEslEventListener> action) {
+			for (IEslEventListener listener : eventListeners) {
+				callbacks.execute(() -> {
+					try {
+						action.accept(listener);
+					} catch (RuntimeException error) {
+						log.warn("ESL listener failed", error);
+					}
+				});
+			}
+		}
+
+		@Override
+		public void disconnected(Throwable cause) {
+			terminate(cause);
+		}
+	}
 }
